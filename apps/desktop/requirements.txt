@@ -1,0 +1,24 @@
+# Desktop GUI Framework
+customtkinter==5.2.2
+
+# Keyboard listeners for global controls / hotkeys
+keyboard==0.13.5
+
+# Windows APIs & GUI helper libraries (if using standard PIL/Pillow for layouts)
+Pillow==10.3.0
+
+# WebSocket library for Chrome Extension synchronization
+websockets==12.0
+
+# MediaPipe for lightweight facial landmark tracking (local avatar)
+mediapipe==0.10.11
+
+# NumPy for MediaPipe array transformations
+numpy==1.26.4
+
+# OpenCV for webcam frame capture in the avatar module
+opencv-python==4.9.0.80
+
+# Linting and testing tools (dev dependencies)
+ruff==0.4.4
+pytest==8.2.0

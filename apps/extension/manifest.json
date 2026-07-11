@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Nextlun Presenter Sync",
+  "version": "1.0.0",
+  "description": "Syncs teleprompter text scrolling with browser presentation files and slides.",
+  "permissions": ["activeTab", "scripting"],
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://docs.google.com/presentation/*"],
+      "js": ["content.js"]
+    }
+  ]
+}
