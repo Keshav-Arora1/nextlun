@@ -9,11 +9,10 @@ import asyncio
 import websockets
 import json
 import threading
-from config import Config
 from teleprompter import TeleprompterManager
 from recorder import FFmpegRecorder
 from avatar import AvatarTracker
-from win_api import WinAPIWrapper
+from overlays import OverlayController
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("Nextlun.Main")
@@ -56,13 +55,14 @@ class StudioDashboard(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("Nextlun Video Production Studio")
-        self.geometry("750x520")
+        self.geometry("750x680")
         self.resizable(False, False)
 
         # Initialize engines
         self.recorder = FFmpegRecorder()
         self.prompter = TeleprompterManager(self)
         self.avatar = AvatarTracker()
+        self.overlay_controller = OverlayController(self)
 
         # Start WebSocket server
         self.ws_thread = WebSocketServerThread(self)
@@ -82,6 +82,9 @@ class StudioDashboard(ctk.CTk):
         
         # Load Global Keyboard Shortcuts
         self.setup_hotkeys()
+
+        # Start Overlay Polling Loop
+        self.after(16, self.poll_overlay_events)
 
     def setup_ui(self):
         # Header Banner
@@ -127,6 +130,38 @@ class StudioDashboard(ctk.CTk):
             command=self.calibrate_noise
         )
         self.calib_btn.pack(fill="x", pady=8)
+
+        # Spotlight Overlay Button
+        self.spotlight_btn = ctk.CTkButton(
+            left_panel, text="[F10] Enable Spotlight", font=("Outfit", 13),
+            fg_color="#34495e", hover_color="#2c3e50", height=38,
+            command=self.toggle_spotlight
+        )
+        self.spotlight_btn.pack(fill="x", pady=8)
+
+        # Keystroke Visualizer Button
+        self.keystroke_btn = ctk.CTkButton(
+            left_panel, text="[F11] Enable Keystroke Log", font=("Outfit", 13),
+            fg_color="#34495e", hover_color="#2c3e50", height=38,
+            command=self.toggle_keystroke
+        )
+        self.keystroke_btn.pack(fill="x", pady=8)
+
+        # Cursor Trails Button
+        self.trail_btn = ctk.CTkButton(
+            left_panel, text="[Ctrl+Shift+K] Enable Trails", font=("Outfit", 13),
+            fg_color="#34495e", hover_color="#2c3e50", height=38,
+            command=self.toggle_trails
+        )
+        self.trail_btn.pack(fill="x", pady=8)
+
+        # Hide Desktop Button
+        self.hidedesktop_btn = ctk.CTkButton(
+            left_panel, text="[Ctrl+Shift+D] Clean Desktop", font=("Outfit", 13),
+            fg_color="#34495e", hover_color="#2c3e50", height=38,
+            command=self.toggle_hide_desktop
+        )
+        self.hidedesktop_btn.pack(fill="x", pady=8)
 
         # PIP Overlay Checkbox Options
         self.use_pip_var = tk.BooleanVar(value=True)
@@ -185,7 +220,15 @@ class StudioDashboard(ctk.CTk):
             keyboard.add_hotkey("ctrl+shift+t", lambda: self.after(0, self.toggle_prompt))
             keyboard.add_hotkey("ctrl+shift+m", lambda: self.after(0, self.toggle_avatar))
             keyboard.add_hotkey("ctrl+shift+n", lambda: self.after(0, self.calibrate_noise))
-            logger.info("Global hotkeys F9, Ctrl+Shift+T, Ctrl+Shift+M, Ctrl+Shift+N bound successfully.")
+            
+            # Overlay controls hotkeys
+            keyboard.add_hotkey("F10", lambda: self.after(0, self.toggle_spotlight))
+            keyboard.add_hotkey("F11", lambda: self.after(0, self.toggle_keystroke))
+            keyboard.add_hotkey("ctrl+shift+k", lambda: self.after(0, self.toggle_trails))
+            keyboard.add_hotkey("ctrl+shift+d", lambda: self.after(0, self.toggle_hide_desktop))
+            keyboard.add_hotkey("esc", lambda: self.after(0, self.reset_all_overlays))
+            
+            logger.info("Global hotkeys F9, Ctrl+Shift+T, Ctrl+Shift+M, Ctrl+Shift+N, F10, F11, Ctrl+Shift+K, Ctrl+Shift+D, Esc bound successfully.")
         except Exception as e:
             logger.error("Failed to bind global hotkeys: %s", e)
 
@@ -267,6 +310,50 @@ class StudioDashboard(ctk.CTk):
         else:
             self.status_lbl.configure(text="Error: Noise suppression filter not loaded.", text_color="#e74c3c")
 
+    def poll_overlay_events(self):
+        """Thread-safe polling and frame rendering callback for overlays."""
+        try:
+            self.overlay_controller.process_queue_events()
+            self.overlay_controller.render_overlay_frame()
+        except Exception as e:
+            logger.error("Error in overlay event loop: %s", e)
+        self.after(16, self.poll_overlay_events)
+
+    def toggle_spotlight(self):
+        active = self.overlay_controller.toggle_spotlight()
+        if active:
+            self.spotlight_btn.configure(text="[F10] Disable Spotlight", fg_color="#e74c3c", hover_color="#c0392b")
+        else:
+            self.spotlight_btn.configure(text="[F10] Enable Spotlight", fg_color="#34495e", hover_color="#2c3e50")
+
+    def toggle_keystroke(self):
+        active = self.overlay_controller.toggle_keystroke_visualizer()
+        if active:
+            self.keystroke_btn.configure(text="[F11] Disable Keystroke Log", fg_color="#e74c3c", hover_color="#c0392b")
+        else:
+            self.keystroke_btn.configure(text="[F11] Enable Keystroke Log", fg_color="#34495e", hover_color="#2c3e50")
+
+    def toggle_trails(self):
+        active = self.overlay_controller.toggle_cursor_trails()
+        if active:
+            self.trail_btn.configure(text="[Ctrl+Shift+K] Disable Trails", fg_color="#e74c3c", hover_color="#c0392b")
+        else:
+            self.trail_btn.configure(text="[Ctrl+Shift+K] Enable Trails", fg_color="#34495e", hover_color="#2c3e50")
+
+    def toggle_hide_desktop(self):
+        hidden = self.overlay_controller.toggle_hide_desktop()
+        if hidden:
+            self.hidedesktop_btn.configure(text="[Ctrl+Shift+D] Restore Desktop", fg_color="#e67e22", hover_color="#d35400")
+        else:
+            self.hidedesktop_btn.configure(text="[Ctrl+Shift+D] Clean Desktop", fg_color="#34495e", hover_color="#2c3e50")
+
+    def reset_all_overlays(self):
+        self.overlay_controller.reset_scene()
+        self.spotlight_btn.configure(text="[F10] Enable Spotlight", fg_color="#34495e", hover_color="#2c3e50")
+        self.keystroke_btn.configure(text="[F11] Enable Keystroke Log", fg_color="#34495e", hover_color="#2c3e50")
+        self.trail_btn.configure(text="[Ctrl+Shift+K] Enable Trails", fg_color="#34495e", hover_color="#2c3e50")
+        self.hidedesktop_btn.configure(text="[Ctrl+Shift+D] Clean Desktop", fg_color="#34495e", hover_color="#2c3e50")
+
     def destroy(self):
         # Stop background subsystems safely upon window exit
         try:
@@ -275,6 +362,8 @@ class StudioDashboard(ctk.CTk):
             self.avatar.stop()
             if self.noise_filter:
                 self.noise_filter.stop()
+            # Clean up overlays and raw hooks listener
+            self.overlay_controller.stop_overlays()
         except Exception as e:
             logger.warning("Cleanup exception during shutdown: %s", e)
         super().destroy()
