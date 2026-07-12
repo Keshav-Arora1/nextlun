@@ -3,8 +3,10 @@ import time
 import logging
 import queue
 import threading
+import gc  # noqa: F401
+import ctypes
 import tkinter as tk
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageChops
 import numpy as np
 
 logger = logging.getLogger("Nextlun.Overlays")
@@ -27,6 +29,15 @@ SPECIAL_KEYS = {
     0x78: "[F9]", 0x79: "[F10]", 0x7A: "[F11]", 0x7B: "[F12]",
 }
 
+# Cross-platform mouse and keyboard event constants
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+WM_SYSKEYDOWN = 0x0104
+WM_SYSKEYUP = 0x0105
+WM_LBUTTONDOWN = 0x0201
+WM_RBUTTONDOWN = 0x0204
+WM_MBUTTONDOWN = 0x0207
+
 # Resolve win32 APIs
 if sys.platform == "win32":
     import ctypes
@@ -38,13 +49,6 @@ if sys.platform == "win32":
     # Constants
     WH_KEYBOARD_LL = 13
     WH_MOUSE_LL = 14
-    WM_KEYDOWN = 0x0100
-    WM_KEYUP = 0x0101
-    WM_SYSKEYDOWN = 0x0104
-    WM_SYSKEYUP = 0x0105
-    WM_LBUTTONDOWN = 0x0201
-    WM_RBUTTONDOWN = 0x0204
-    WM_MBUTTONDOWN = 0x0207
     
     # Struct definitions
     class POINT(Structure):
@@ -267,8 +271,18 @@ class LayeredOverlayWindow(tk.Toplevel):
             user32.SetWindowLongW(self.hwnd, GWL_EXSTYLE, style | 0x00080000 | 0x00000020 | 0x00000008)
             
             # Initialize double buffered DC & 32-bit DIB Bitmap once to prevent leaks
-            self.hdc_screen = user32.GetDC(0)
-            self.hdc_mem = gdi32.CreateCompatibleDC(self.hdc_screen)
+            self.dpi_scale = 1.0
+            self.hdc_screen = None
+            try:
+                self.hdc_screen = user32.GetDC(0)
+                if self.hdc_screen:
+                    dpi_x = gdi32.GetDeviceCaps(self.hdc_screen, 88)
+                    self.dpi_scale = dpi_x / 96.0
+                self.hdc_mem = gdi32.CreateCompatibleDC(self.hdc_screen)
+            finally:
+                if self.hdc_screen:
+                    user32.ReleaseDC(0, self.hdc_screen)
+                    self.hdc_screen = None
             
             bmi = BITMAPINFO()
             bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER)
@@ -288,8 +302,6 @@ class LayeredOverlayWindow(tk.Toplevel):
             )
             
             self.old_bitmap = gdi32.SelectObject(self.hdc_mem, self.hbitmap)
-            user32.ReleaseDC(0, self.hdc_screen)
-            self.hdc_screen = None
 
     def update_layered(self, bgra_bytes):
         """Draws the BGRA frame buffer to the screen using UpdateLayeredWindow."""
@@ -650,6 +662,239 @@ class DesktopHider:
         logger.info("Desktop and window arrangements fully restored.")
 
 
+class MatrixGridOverlay:
+    """Renders 3x3 or 4x4 grid lines on transparent canvas and translates coordinates."""
+    def __init__(self, controller):
+        self.controller = controller
+        self.grid_size = 3  # Default 3x3
+        self.active = False
+
+    def render(self, draw_img):
+        if not self.active:
+            return
+
+        width, height = draw_img.size
+        draw = ImageDraw.Draw(draw_img)
+
+        # Grid lines color: semi-transparent emerald green
+        grid_color = (46, 204, 113, 180)
+        font_color = (255, 255, 255, 220)
+
+        # Load font
+        try:
+            font = ImageFont.truetype("arial.ttf", 16)
+        except Exception:
+            font = ImageFont.load_default()
+
+        # Draw vertical lines
+        for i in range(1, self.grid_size):
+            x = int(width * (i / self.grid_size))
+            draw.line([(x, 0), (x, height)], fill=grid_color, width=2)
+
+        # Draw horizontal lines
+        for i in range(1, self.grid_size):
+            y = int(height * (i / self.grid_size))
+            draw.line([(0, y), (width, y)], fill=grid_color, width=2)
+
+        # Draw cell labels (row, col) at the center of each cell
+        for r in range(self.grid_size):
+            for c in range(self.grid_size):
+                cell_x1 = int(width * (c / self.grid_size))
+                cell_y1 = int(height * (r / self.grid_size))
+                cell_x2 = int(width * ((c + 1) / self.grid_size))
+                cell_y2 = int(height * ((r + 1) / self.grid_size))
+
+                center_x = (cell_x1 + cell_x2) // 2
+                center_y = (cell_y1 + cell_y2) // 2
+
+                label = f"({r},{c})"
+                try:
+                    bbox = font.getbbox(label)
+                    tw = bbox[2] - bbox[0]
+                    th = bbox[3] - bbox[1]
+                except AttributeError:
+                    tw, th = font.getsize(label)
+
+                draw.rectangle(
+                    [center_x - tw//2 - 4, center_y - th//2 - 4, center_x + tw//2 + 4, center_y + th//2 + 4],
+                    fill=(15, 15, 15, 120),
+                    outline=grid_color,
+                    width=1
+                )
+                draw.text((center_x - tw//2, center_y - th//2 - 2), label, font=font, fill=font_color)
+
+    def get_cell_from_coords(self, px, py):
+        """Translates physical coordinates into grid row/col indices."""
+        if not self.controller.overlay_window:
+            return None
+
+        screen_x = self.controller.overlay_window.screen_x
+        screen_y = self.controller.overlay_window.screen_y
+        logical_width = self.controller.overlay_window.screen_width
+        logical_height = self.controller.overlay_window.screen_height
+
+        # Calculate DPI scale on Windows (reading cached window property)
+        dpi_scale = 1.0
+        if self.controller.overlay_window:
+            dpi_scale = getattr(self.controller.overlay_window, "dpi_scale", 1.0)
+
+        physical_width = logical_width * dpi_scale
+        physical_height = logical_height * dpi_scale
+
+        # Subtract physical screen offset
+        lx = px - screen_x
+        ly = py - screen_y
+
+        if physical_width > 0 and physical_height > 0:
+            if 0 <= lx <= physical_width and 0 <= ly <= physical_height:
+                col = int(lx / physical_width * self.grid_size)
+                row = int(ly / physical_height * self.grid_size)
+                col = max(0, min(self.grid_size - 1, col))
+                row = max(0, min(self.grid_size - 1, row))
+                return row, col
+        return None
+
+
+class JupyterIsolator:
+    """Detects active Jupyter cell boundaries and renders blurred/dimmed background filter outside it."""
+    def __init__(self, controller):
+        self.controller = controller
+        self.active = False
+        self.thread = None
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
+
+        # Active cell coordinates (logical pixels)
+        self.active_cell_rect = None  # (x, y, w, h)
+        self.blurred_screen_img = None  # PIL Image
+
+    def start(self):
+        self.active = True
+        self.stop_event.clear()
+        self.thread = threading.Thread(target=self._run_loop, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.active = False
+        self.stop_event.set()
+        if self.thread:
+            self.thread.join(timeout=1.0)
+            self.thread = None
+        with self.lock:
+            self.active_cell_rect = None
+            self.blurred_screen_img = None
+
+    def _run_loop(self):
+        # Lazy-load mss and cv2
+        try:
+            import mss
+            import cv2
+        except ImportError as e:
+            logger.error("Failed to lazy-load mss or cv2: %s", e)
+            return
+
+        while not self.stop_event.is_set():
+            try:
+                self._update_isolation(mss, cv2)
+            except Exception as e:
+                logger.error("Error in JupyterIsolator update: %s", e)
+            time.sleep(0.1)  # 10 FPS
+
+    def _update_isolation(self, mss_lib, cv2_lib):
+        if not self.controller.overlay_window:
+            return
+
+        screen_x = self.controller.overlay_window.screen_x
+        screen_y = self.controller.overlay_window.screen_y
+        logical_width = self.controller.overlay_window.screen_width
+        logical_height = self.controller.overlay_window.screen_height
+
+        # DPI scale detection (cache-optimized)
+        dpi_scale = 1.0
+        if self.controller.overlay_window:
+            dpi_scale = getattr(self.controller.overlay_window, "dpi_scale", 1.0)
+
+        physical_width = int(logical_width * dpi_scale)
+        physical_height = int(logical_height * dpi_scale)
+
+        # Capture screen region
+        with mss_lib.mss() as sct:
+            monitor = {
+                "top": int(screen_y),
+                "left": int(screen_x),
+                "width": physical_width,
+                "height": physical_height
+            }
+            screenshot = sct.grab(monitor)
+
+        np_img = np.array(screenshot)
+
+        # Detect mouse cursor physical position
+        if sys.platform == "win32":
+            pt = POINT()
+            user32.GetCursorPos(byref(pt))
+            mx, my = pt.x, pt.y
+        else:
+            mx, my = self.controller.overlay_window.winfo_pointerxy()
+
+        # Scale down for massive performance improvements in computer vision & blur loops
+        cv_scale = 0.25
+        small_width = int(physical_width * cv_scale)
+        small_height = int(physical_height * cv_scale)
+        small_np = cv2_lib.resize(np_img, (small_width, small_height), interpolation=cv2_lib.INTER_AREA)
+
+        lmx = mx - screen_x
+        lmy = my - screen_y
+
+        # Convert to grayscale
+        gray = cv2_lib.cvtColor(small_np, cv2_lib.COLOR_BGRA2GRAY)
+
+        # Find contours using adaptive thresholding on downsampled image
+        thresh = cv2_lib.adaptiveThreshold(
+            gray, 255, cv2_lib.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2_lib.THRESH_BINARY_INV, 11, 2
+        )
+
+        contours, _ = cv2_lib.findContours(thresh, cv2_lib.RETR_EXTERNAL, cv2_lib.CHAIN_APPROX_SIMPLE)
+
+        active_cell = None
+        for contour in contours:
+            peri = cv2_lib.arcLength(contour, True)
+            approx = cv2_lib.approxPolyDP(contour, 0.02 * peri, True)
+
+            if len(approx) == 4:
+                x, y, w, h = cv2_lib.boundingRect(approx)
+                if w > (100 * cv_scale) and h > (30 * cv_scale) and w < (small_width - 10 * cv_scale) and h < (small_height - 10 * cv_scale):
+                    if x <= (lmx * cv_scale) <= x + w and y <= (lmy * cv_scale) <= y + h:
+                        if active_cell is None or (w * h < active_cell[2] * active_cell[3]):
+                            active_cell = (x, y, w, h)
+
+        # Update values thread-safely
+        with self.lock:
+            if active_cell:
+                # Convert back from downsampled space and physical space to logical pixels
+                self.active_cell_rect = (
+                    (active_cell[0] / cv_scale) / dpi_scale,
+                    (active_cell[1] / cv_scale) / dpi_scale,
+                    (active_cell[2] / cv_scale) / dpi_scale,
+                    (active_cell[3] / cv_scale) / dpi_scale
+                )
+            else:
+                self.active_cell_rect = None
+
+            # Apply Gaussian blur on downsampled captured screen (highly optimized) and dim
+            # Kernel (13, 13) on 0.25x image approximates (51, 51) on 1x image
+            blurred_small = cv2_lib.GaussianBlur(small_np, (13, 13), 0)
+            blurred_small_rgba = cv2_lib.cvtColor(blurred_small, cv2_lib.COLOR_BGRA2RGBA)
+            
+            # Upscale RGBA blurred image back to physical size
+            blurred_rgba = cv2_lib.resize(blurred_small_rgba, (physical_width, physical_height), interpolation=cv2_lib.INTER_LINEAR)
+            pil_blurred = Image.fromarray(blurred_rgba, mode="RGBA")
+
+            dim_overlay = Image.new("RGBA", pil_blurred.size, (0, 0, 0, 100))
+            self.blurred_screen_img = Image.alpha_composite(pil_blurred, dim_overlay)
+
+
 class OverlayController:
     """Orchestrates all overlay window states, raw thread inputs, and coordinate visual renderings."""
     def __init__(self, main_app):
@@ -674,6 +919,8 @@ class OverlayController:
         self.spotlight = SpotlightRenderer(self)
         self.keystrokes = KeystrokeVisualizer(self)
         self.desktop_hider = DesktopHider(self)
+        self.matrix_grid = MatrixGridOverlay(self)
+        self.jupyter_isolator = JupyterIsolator(self)
         
         self.start_overlay_window()
         if sys.platform == "win32":
@@ -709,6 +956,9 @@ class OverlayController:
             
         if self.desktop_hider:
             self.desktop_hider.restore_desktop()
+
+        if self.jupyter_isolator:
+            self.jupyter_isolator.stop()
             
         if self.overlay_window:
             try:
@@ -739,6 +989,19 @@ class OverlayController:
             self.desktop_hider.hide_desktop()
         return self.desktop_hider.is_hidden
 
+    def toggle_matrix_grid(self):
+        self.matrix_grid.active = not self.matrix_grid.active
+        self.update_visibility()
+        return self.matrix_grid.active
+
+    def toggle_jupyter_isolator(self):
+        if self.jupyter_isolator.active:
+            self.jupyter_isolator.stop()
+        else:
+            self.jupyter_isolator.start()
+        self.update_visibility()
+        return self.jupyter_isolator.active
+
     def reset_scene(self):
         """Disables all active visuals, clears buffers, and restores desktop structures."""
         self.is_spotlight_active = False
@@ -747,6 +1010,8 @@ class OverlayController:
         self.trail_points.clear()
         self.ripples.clear()
         self.keystrokes.buffer.clear()
+        self.matrix_grid.active = False
+        self.jupyter_isolator.stop()
         
         self.desktop_hider.restore_desktop()
         self.update_visibility()
@@ -756,7 +1021,9 @@ class OverlayController:
         if not self.overlay_window:
             return
             
-        any_active = self.is_spotlight_active or self.is_trail_active or self.is_keystroke_active
+        any_active = (self.is_spotlight_active or self.is_trail_active or 
+                      self.is_keystroke_active or self.matrix_grid.active or 
+                      self.jupyter_isolator.active)
         if any_active:
             if not self.overlay_window.winfo_viewable():
                 self.overlay_window.deiconify()
@@ -835,6 +1102,16 @@ class OverlayController:
                         "time": time.time(),
                         "color": color
                     })
+                    
+                    if self.matrix_grid.active:
+                        cell = self.matrix_grid.get_cell_from_coords(x, y)
+                        if cell:
+                            row, col = cell
+                            logger.info("Matrix Grid clicked: row=%d, col=%d (physical coords: x=%d, y=%d)", row, col, x, y)
+                            if hasattr(self.main_app, "status_lbl"):
+                                self.main_app.after(0, lambda r=row, c=col: self.main_app.status_lbl.configure(
+                                    text=f"Matrix Grid Clicked: Cell ({r}, {c})", text_color="#2ecc71"
+                                ))
             except queue.Empty:
                 break
 
@@ -856,25 +1133,51 @@ class OverlayController:
         else:
             cx, cy = self.overlay_window.winfo_pointerxy()
             
-        # 1. Base Opacity Mask Setup
-        if self.is_spotlight_active:
+        # 1. Base Opacity Mask Setup (including Jupyter Isolator)
+        if self.jupyter_isolator.active:
+            with self.jupyter_isolator.lock:
+                blurred_img = self.jupyter_isolator.blurred_screen_img
+                cell_rect = self.jupyter_isolator.active_cell_rect
+            
+            if blurred_img:
+                if blurred_img.size != (width, height):
+                    blurred_img = blurred_img.resize((width, height), Image.Resampling.LANCZOS)
+                draw_img = blurred_img.copy()
+            else:
+                draw_img = Image.new("RGBA", (width, height), (0, 0, 0, 102))
+        elif self.is_spotlight_active:
             draw_img = Image.new("RGBA", (width, height), (0, 0, 0, 102))
-            screen_mask = Image.new("L", (width, height), 102)
-            self.spotlight.render(draw_img, screen_mask, cx, cy, screen_x, screen_y)
-            draw_img.putalpha(screen_mask)
         else:
             draw_img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+            
+        # 2. Compute Cutout Masks
+        mask = Image.new("L", (width, height), 255)
+        
+        if self.jupyter_isolator.active and cell_rect:
+            mask_draw = ImageDraw.Draw(mask)
+            cx_c, cy_c, cw_c, ch_c = cell_rect
+            mask_draw.rectangle([cx_c, cy_c, cx_c + cw_c, cy_c + ch_c], fill=0)
+            
+        if self.is_spotlight_active:
+            spotlight_mask = Image.new("L", (width, height), 102)
+            self.spotlight.render(draw_img, spotlight_mask, cx, cy, screen_x, screen_y)
+            mask = ImageChops.multiply(mask, spotlight_mask)
+            
+        # Apply mask to draw_img alpha channel
+        if self.jupyter_isolator.active or self.is_spotlight_active:
+            r_ch, g_ch, b_ch, a_ch = draw_img.split()
+            new_a = ImageChops.multiply(a_ch, mask)
+            draw_img = Image.merge("RGBA", (r_ch, g_ch, b_ch, new_a))
             
         draw = ImageDraw.Draw(draw_img)
         now = time.time()
         
-        # 2. Linear Interpolated Cursor Trails
+        # 3. Linear Interpolated Cursor Trails
         if self.is_trail_active:
             if self.last_trail_pos:
                 dx = cx - self.last_trail_pos[0]
                 dy = cy - self.last_trail_pos[1]
                 dist = (dx**2 + dy**2)**0.5
-                # Fill gaps between successive sparse mouse updates (lerp)
                 if dist > 5:
                     steps = int(dist / 5)
                     for i in range(1, steps + 1):
@@ -889,7 +1192,6 @@ class OverlayController:
                 
             self.last_trail_pos = (cx, cy)
             
-            # Render active trails
             trail_dur = 0.4
             self.trail_points = [p for p in self.trail_points if now - p["time"] < trail_dur]
             for p in self.trail_points:
@@ -906,7 +1208,7 @@ class OverlayController:
             self.last_trail_pos = None
             self.trail_points.clear()
             
-        # 3. Quadratic Ripple Animation Rendering
+        # 4. Quadratic Ripple Animation Rendering
         ripple_dur = 0.4
         max_ripple_radius = 40
         self.ripples = [r for r in self.ripples if now - r["time"] < ripple_dur]
@@ -925,13 +1227,15 @@ class OverlayController:
                 width=3
             )
             
-        # 4. Render Keystroke box overlays
+        # 5. Render Keystroke box overlays
         if self.is_keystroke_active:
             self.keystrokes.render(draw_img)
             
-        # 5. Format conversion to BGRA for GDI transmission
-        r, g, b, a = draw_img.split()
-        bgra_img = Image.merge("RGBA", (b, g, r, a))
-        bgra_bytes = bgra_img.tobytes()
+        # 6. Render Matrix Grid lines
+        if self.matrix_grid.active:
+            self.matrix_grid.render(draw_img)
+            
+        # 7. Format conversion to BGRA for GDI transmission
+        bgra_bytes = draw_img.tobytes("raw", "BGRA")
         
         self.overlay_window.update_layered(bgra_bytes)

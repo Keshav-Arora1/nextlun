@@ -13,6 +13,8 @@ from teleprompter import TeleprompterManager
 from recorder import FFmpegRecorder
 from avatar import AvatarTracker
 from overlays import OverlayController
+from latex_renderer import LaTeXRenderer
+from carbon_generator import CarbonGenerator
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("Nextlun.Main")
@@ -55,7 +57,7 @@ class StudioDashboard(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("Nextlun Video Production Studio")
-        self.geometry("750x680")
+        self.geometry("750x880")
         self.resizable(False, False)
 
         # Initialize engines
@@ -163,6 +165,38 @@ class StudioDashboard(ctk.CTk):
         )
         self.hidedesktop_btn.pack(fill="x", pady=8)
 
+        # Matrix Grid Button
+        self.grid_btn = ctk.CTkButton(
+            left_panel, text="[Ctrl+Shift+G] Enable Grid", font=("Outfit", 13),
+            fg_color="#34495e", hover_color="#2c3e50", height=38,
+            command=self.toggle_matrix_grid
+        )
+        self.grid_btn.pack(fill="x", pady=8)
+
+        # Jupyter Isolator Button
+        self.jupyter_btn = ctk.CTkButton(
+            left_panel, text="[Ctrl+Shift+J] Enable Jupyter Isolator", font=("Outfit", 13),
+            fg_color="#34495e", hover_color="#2c3e50", height=38,
+            command=self.toggle_jupyter_isolation
+        )
+        self.jupyter_btn.pack(fill="x", pady=8)
+
+        # LaTeX Dialog Editor Button
+        self.latex_btn = ctk.CTkButton(
+            left_panel, text="[Ctrl+Shift+F5] LaTeX Editor", font=("Outfit", 13),
+            fg_color="#9b59b6", hover_color="#8e44ad", height=38,
+            command=self.open_latex_renderer
+        )
+        self.latex_btn.pack(fill="x", pady=8)
+
+        # Export clipboard using Carbon Button
+        self.carbon_btn = ctk.CTkButton(
+            left_panel, text="[Ctrl+Shift+F8] Export Code (Carbon)", font=("Outfit", 13),
+            fg_color="#3498db", hover_color="#2980b9", height=38,
+            command=self.export_carbon
+        )
+        self.carbon_btn.pack(fill="x", pady=8)
+
         # PIP Overlay Checkbox Options
         self.use_pip_var = tk.BooleanVar(value=True)
         self.pip_chk = ctk.CTkCheckBox(
@@ -226,9 +260,13 @@ class StudioDashboard(ctk.CTk):
             keyboard.add_hotkey("F11", lambda: self.after(0, self.toggle_keystroke))
             keyboard.add_hotkey("ctrl+shift+k", lambda: self.after(0, self.toggle_trails))
             keyboard.add_hotkey("ctrl+shift+d", lambda: self.after(0, self.toggle_hide_desktop))
+            keyboard.add_hotkey("ctrl+shift+g", lambda: self.after(0, self.toggle_matrix_grid))
+            keyboard.add_hotkey("ctrl+shift+j", lambda: self.after(0, self.toggle_jupyter_isolation))
+            keyboard.add_hotkey("ctrl+shift+f5", lambda: self.after(0, self.open_latex_renderer))
+            keyboard.add_hotkey("ctrl+shift+f8", lambda: self.after(0, self.export_carbon))
             keyboard.add_hotkey("esc", lambda: self.after(0, self.reset_all_overlays))
             
-            logger.info("Global hotkeys F9, Ctrl+Shift+T, Ctrl+Shift+M, Ctrl+Shift+N, F10, F11, Ctrl+Shift+K, Ctrl+Shift+D, Esc bound successfully.")
+            logger.info("Global hotkeys F9, Ctrl+Shift+T, Ctrl+Shift+M, Ctrl+Shift+N, F10, F11, Ctrl+Shift+K, Ctrl+Shift+D, Ctrl+Shift+G, Ctrl+Shift+J, Ctrl+Shift+F5, Ctrl+Shift+F8, Esc bound successfully.")
         except Exception as e:
             logger.error("Failed to bind global hotkeys: %s", e)
 
@@ -347,12 +385,47 @@ class StudioDashboard(ctk.CTk):
         else:
             self.hidedesktop_btn.configure(text="[Ctrl+Shift+D] Clean Desktop", fg_color="#34495e", hover_color="#2c3e50")
 
+    def toggle_matrix_grid(self):
+        active = self.overlay_controller.toggle_matrix_grid()
+        if active:
+            self.grid_btn.configure(text="[Ctrl+Shift+G] Disable Grid", fg_color="#e74c3c", hover_color="#c0392b")
+        else:
+            self.grid_btn.configure(text="[Ctrl+Shift+G] Enable Grid", fg_color="#34495e", hover_color="#2c3e50")
+
+    def toggle_jupyter_isolation(self):
+        active = self.overlay_controller.toggle_jupyter_isolator()
+        if active:
+            self.jupyter_btn.configure(text="[Ctrl+Shift+J] Disable Jupyter Isolator", fg_color="#e74c3c", hover_color="#c0392b")
+        else:
+            self.jupyter_btn.configure(text="[Ctrl+Shift+J] Enable Jupyter Isolator", fg_color="#34495e", hover_color="#2c3e50")
+
+    def open_latex_renderer(self):
+        LaTeXRenderer(self)
+
+    def export_carbon(self):
+        file_path = filedialog.asksaveasfilename(
+            defaultextension=".png",
+            filetypes=[("PNG Image", "*.png")],
+            title="Save Carbon Code Image"
+        )
+        if file_path:
+            self.status_lbl.configure(text="Generating Carbon image...", text_color="#f1c40f")
+            def on_success(path):
+                self.status_lbl.configure(text=f"Carbon image saved to {os.path.basename(path)}", text_color="#2ecc71")
+            def on_error(err):
+                self.status_lbl.configure(text=f"Carbon error: {err}", text_color="#e74c3c")
+            CarbonGenerator.export_clipboard_to_file(
+                file_path, parent=self, on_success=on_success, on_error=on_error
+            )
+
     def reset_all_overlays(self):
         self.overlay_controller.reset_scene()
         self.spotlight_btn.configure(text="[F10] Enable Spotlight", fg_color="#34495e", hover_color="#2c3e50")
         self.keystroke_btn.configure(text="[F11] Enable Keystroke Log", fg_color="#34495e", hover_color="#2c3e50")
         self.trail_btn.configure(text="[Ctrl+Shift+K] Enable Trails", fg_color="#34495e", hover_color="#2c3e50")
         self.hidedesktop_btn.configure(text="[Ctrl+Shift+D] Clean Desktop", fg_color="#34495e", hover_color="#2c3e50")
+        self.grid_btn.configure(text="[Ctrl+Shift+G] Enable Grid", fg_color="#34495e", hover_color="#2c3e50")
+        self.jupyter_btn.configure(text="[Ctrl+Shift+J] Enable Jupyter Isolator", fg_color="#34495e", hover_color="#2c3e50")
 
     def destroy(self):
         # Stop background subsystems safely upon window exit

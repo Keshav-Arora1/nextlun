@@ -140,3 +140,5 @@ desktop.ini
 /workspace/
 /temp/
 *.log
+test_venv/
+
